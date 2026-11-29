@@ -7,6 +7,8 @@
 import { render, useCallback, useEffect, useMemo, useRef, useState } from "hono/jsx/dom";
 import { getT } from "../i18n/client";
 import { Footer } from "./components/Footer";
+import { createSha256, type StreamingSha256 } from "./sha256-stream";
+import { createRecvSink, type RecvSink } from "./recv-sink";
 
 type RoomRole = "offerer" | "answerer" | null;
 
@@ -119,7 +121,8 @@ function RoomApp({ roomId, maxConcurrent }: RoomAppProps) {
   const receiverActiveSidRef = useRef<number | null>(null);
 
   const incomingMetaRef = useRef<IncomingMeta | null>(null);
-  const recvChunksRef = useRef<Uint8Array[]>([]);
+  const recvSinkRef = useRef<RecvSink | null>(null);
+  const recvShaRef = useRef<StreamingSha256 | null>(null);
   const recvBytesRef = useRef(0);
   const downloadUrlRef = useRef<string | null>(null);
 
@@ -207,17 +210,25 @@ function RoomApp({ roomId, maxConcurrent }: RoomAppProps) {
 
     if (downloadUrlRef.current) {
       URL.revokeObjectURL(downloadUrlRef.current);
+      downloadUrlRef.current = null;
     }
 
-    const blob = new Blob(recvChunksRef.current, { type: meta.mime });
-    const actualSha256 = await sha256ArrayBuffer(await blob.arrayBuffer());
+    const sink = recvSinkRef.current;
+    if (!sink) return;
+    recvSinkRef.current = null;
+
+    const blob = await sink.finish();
+    const actualSha256 = recvShaRef.current?.hex() ?? "";
+    recvShaRef.current = null;
     if (actualSha256 !== expectedSha256) {
+      await sink.abort();
       setDownload(null);
       setStatus(t.status.checksumMismatch);
       return;
     }
 
     const url = URL.createObjectURL(blob);
+
     downloadUrlRef.current = url;
 
     setDownload({ url, name: meta.name, size: meta.size });
@@ -255,30 +266,48 @@ function RoomApp({ roomId, maxConcurrent }: RoomAppProps) {
         };
       });
 
+    // Checksum is computed incrementally over the plaintext bytes as they are
+    // sent, so we never need to load the whole file into memory at once.
+    const sha = createSha256();
+
     const sendChunk = async (value: Uint8Array) => {
-      const chunk = value.buffer.slice(value.byteOffset, value.byteOffset + value.byteLength);
-      let payload: ArrayBuffer = chunk;
-      if (encrypted) payload = await encryptChunk(chunk, cryptoKeyRef.current);
+      if (dc.bufferedAmount > 8 * 1024 * 1024) await waitDrain();
+      sha.update(value);
+      let payload: ArrayBuffer =
+        value.byteOffset === 0 && value.byteLength === value.buffer.byteLength
+          ? value.buffer
+          : value.buffer.slice(value.byteOffset, value.byteOffset + value.byteLength);
+      if (encrypted) payload = await encryptChunk(payload, cryptoKeyRef.current);
       dc.send(payload);
       sent += value.byteLength;
       setSendProgress({ sent, total: file.size });
-      if (dc.bufferedAmount > 8 * 1024 * 1024) await waitDrain();
     };
 
+    // Pipeline: keep a few chunk reads in flight so disk I/O overlaps with
+    // the network instead of serializing read -> encrypt -> send per chunk.
+    const PIPELINE_DEPTH = 3;
     const chunkSize = encrypted ? negotiatedChunkSize - 12 - 16 : negotiatedChunkSize;
     let offset = 0;
-    while (offset < file.size) {
-      const slice = file.slice(offset, offset + chunkSize);
-      const buf = await slice.arrayBuffer();
+    const inFlight: Promise<ArrayBuffer>[] = [];
+    const fillPipeline = () => {
+      while (inFlight.length < PIPELINE_DEPTH && offset < file.size) {
+        const end = Math.min(offset + chunkSize, file.size);
+        inFlight.push(file.slice(offset, end).arrayBuffer());
+        offset = end;
+      }
+    };
+
+    while (true) {
+      fillPipeline();
+      if (inFlight.length === 0) break;
+      const buf = await inFlight.shift()!;
       const value = new Uint8Array(buf);
       if (value.byteLength === 0) break;
       await sendChunk(value);
-      offset += value.byteLength;
     }
 
     setStatus(t.status.generatingFile);
-    const sha256 = await fileSha256(file);
-    dc.send(JSON.stringify({ type: "done", sha256 } satisfies DoneMessage));
+    dc.send(JSON.stringify({ type: "done", sha256: sha.hex() } satisfies DoneMessage));
     log("[send] completed, peer:", peer.peerId);
     setStatus(t.status.sendComplete);
     peer.sent = true;
@@ -322,6 +351,21 @@ function RoomApp({ roomId, maxConcurrent }: RoomAppProps) {
       const keyParam = new URLSearchParams(location.hash.slice(1)).get("k");
       cryptoKeyRef.current = keyParam ? await importAesKey(b64urlDecode(keyParam)) : null;
 
+      // ICE servers come from the server so TURN relays can be configured via
+      // environment variables (wrangler vars) without touching client code.
+      let iceServers: RTCIceServer[] = [{ urls: "stun:stun.cloudflare.com:3478" }];
+      try {
+        const res = await fetch("/api/rtc-config");
+        if (res.ok) {
+          const cfg = (await res.json()) as { iceServers?: RTCIceServer[] };
+          if (Array.isArray(cfg.iceServers) && cfg.iceServers.length > 0) {
+            iceServers = cfg.iceServers;
+          }
+        }
+      } catch (err) {
+        console.warn("[rtc] failed to load rtc-config, using default STUN only:", err);
+      }
+
       const ws = await connectSignaling(roomId, clientId);
       wsRef.current = ws;
 
@@ -352,7 +396,7 @@ function RoomApp({ roomId, maxConcurrent }: RoomAppProps) {
         if (existing) return existing;
 
         const pc = new RTCPeerConnection({
-          iceServers: [{ urls: "stun:stun.cloudflare.com:3478" }],
+          iceServers,
         });
 
         const peer: OffererPeer = {
@@ -457,7 +501,11 @@ function RoomApp({ roomId, maxConcurrent }: RoomAppProps) {
             if (m.type === "meta") {
               log("[recv] starting:", m.name, "size:", m.size);
               incomingMetaRef.current = m;
-              recvChunksRef.current = [];
+              if (recvSinkRef.current) {
+                await recvSinkRef.current.abort();
+              }
+              recvSinkRef.current = await createRecvSink();
+              recvShaRef.current = createSha256();
               recvBytesRef.current = 0;
               setDownload(null);
               setRecvProgress({ got: 0, total: m.size });
@@ -483,8 +531,13 @@ function RoomApp({ roomId, maxConcurrent }: RoomAppProps) {
           if (incomingMetaRef.current.encrypted) {
             plain = await decryptChunk(ab, cryptoKeyRef.current);
           }
-          recvChunksRef.current.push(new Uint8Array(plain));
-          recvBytesRef.current += plain.byteLength;
+          const chunk = new Uint8Array(plain);
+          const sink = recvSinkRef.current;
+          const sha = recvShaRef.current;
+          if (!sink || !sha) return;
+          await sink.write(chunk);
+          sha.update(chunk);
+          recvBytesRef.current += chunk.byteLength;
           setRecvProgress({ got: recvBytesRef.current, total: incomingMetaRef.current.size });
         };
       };
@@ -493,7 +546,7 @@ function RoomApp({ roomId, maxConcurrent }: RoomAppProps) {
         if (receiverPcRef.current) return receiverPcRef.current;
 
         const pc = new RTCPeerConnection({
-          iceServers: [{ urls: "stun:stun.cloudflare.com:3478" }],
+          iceServers,
         });
         receiverPcRef.current = pc;
         receiverPeerIdRef.current = peerId;
@@ -1054,18 +1107,6 @@ function getClientId() {
 async function toArrayBuffer(data: BufferLike) {
   if (data instanceof ArrayBuffer) return data;
   return data.arrayBuffer();
-}
-
-async function fileSha256(file: File) {
-  return sha256ArrayBuffer(await file.arrayBuffer());
-}
-
-async function sha256ArrayBuffer(value: ArrayBuffer) {
-  return bytesToHex(new Uint8Array(await crypto.subtle.digest("SHA-256", value)));
-}
-
-function bytesToHex(value: Uint8Array) {
-  return Array.from(value, (byte) => byte.toString(16).padStart(2, "0")).join("");
 }
 
 /** ---------- crypto (optional E2E) ---------- */
