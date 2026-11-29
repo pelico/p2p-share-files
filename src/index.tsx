@@ -7,6 +7,10 @@ import { detectLocale, getTranslations, supportedLocales, type Locale } from "./
 type Bindings = CloudflareBindings & {
   ROOM: DurableObjectNamespace;
   ROOM_RATE_LIMITER: RateLimit;
+  /** Optional TURN relay config (comma-separated URLs). */
+  TURN_URLS?: string;
+  TURN_USERNAME?: string;
+  TURN_CREDENTIAL?: string;
 };
 
 const app = new Hono<{ Bindings: Bindings }>();
@@ -97,6 +101,27 @@ app.post("/api/rooms", async (c) => {
     body: JSON.stringify({ maxConcurrent, creatorCid }),
   });
   return c.json({ roomId });
+});
+
+app.get("/api/rtc-config", (c) => {
+  const iceServers: { urls: string[]; username?: string; credential?: string }[] = [];
+
+  const turnUrls = (c.env.TURN_URLS ?? "")
+    .split(",")
+    .map((s) => s.trim())
+    .filter(Boolean);
+  if (turnUrls.length > 0) {
+    const server: { urls: string[]; username?: string; credential?: string } = { urls: turnUrls };
+    if (c.env.TURN_USERNAME) server.username = c.env.TURN_USERNAME;
+    if (c.env.TURN_CREDENTIAL) server.credential = c.env.TURN_CREDENTIAL;
+    iceServers.push(server);
+  }
+
+  // STUN is free and covers the majority of home networks; TURN (if configured
+  // above) covers symmetric NATs that STUN cannot punch through.
+  iceServers.push({ urls: ["stun:stun.cloudflare.com:3478", "stun:stun.l.google.com:19302"] });
+
+  return c.json({ iceServers });
 });
 
 app.get("/ws/:roomId", (c) => {

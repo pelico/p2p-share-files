@@ -58,6 +58,19 @@
 	 */
 	// "vars": {  "MY_VARIABLE": "production_value" }
 	/**
+	 * Optional TURN relay for cross-network transfers behind symmetric NATs.
+	 * STUN alone fails on symmetric NATs (many corporate networks, phone
+	 * hotspots, CGNAT); TURN relays those connections and lifts the success
+	 * rate dramatically. Metered.ca offers a free tier (4GB/month):
+	 * "vars": {
+	 *   "TURN_URLS": "turn:standard.relay.metered.ca:80?transport=udp,turns:standard.relay.metered.ca:443?transport=tcp",
+	 *   "TURN_USERNAME": "your-free-username",
+	 *   "TURN_CREDENTIAL": "your-free-credential"
+	 * }
+	 * Or a self-hosted coturn on any VPS:
+	 * "vars": { "TURN_URLS": "turn:turn.your-domain.com:3478?transport=udp", "TURN_USERNAME": "user", "TURN_CREDENTIAL": "pass" }
+	 */
+	/**
 	 * Service Bindings (communicate between multiple Workers)
 	 * https://developers.cloudflare.com/workers/wrangler/configuration/#service-bindings
 	 */
