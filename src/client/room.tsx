@@ -492,7 +492,7 @@ function RoomApp({ roomId, maxConcurrent }: RoomAppProps) {
           setStatus(t.status.dataChannelError);
         };
 
-        ch.onmessage = async (ev) => {
+        const handleReceiverMessage = async (ev: MessageEvent) => {
           if (typeof ev.data === "string") {
             const m = safeJson(ev.data) as DataMessage | null;
             if (!m) return;
@@ -518,6 +518,7 @@ function RoomApp({ roomId, maxConcurrent }: RoomAppProps) {
             }
 
             if (m.type === "done") {
+              if (incomingMetaRef.current?.encrypted && !cryptoKeyRef.current) return;
               log("[recv] completed");
               await finalizeDownload(m.sha256);
             }
@@ -525,6 +526,7 @@ function RoomApp({ roomId, maxConcurrent }: RoomAppProps) {
           }
 
           if (!incomingMetaRef.current) return;
+          if (incomingMetaRef.current.encrypted && !cryptoKeyRef.current) return;
           const ab = await toArrayBuffer(ev.data as BufferLike);
 
           let plain = ab;
@@ -539,6 +541,19 @@ function RoomApp({ roomId, maxConcurrent }: RoomAppProps) {
           sha.update(chunk);
           recvBytesRef.current += chunk.byteLength;
           setRecvProgress({ got: recvBytesRef.current, total: incomingMetaRef.current.size });
+        };
+
+        // Data channel messages arrive in order, but an async onmessage
+        // handler suspends at its first await and lets the next message's
+        // handler start early. That drops chunks while the receive sink is
+        // still being created and can write decrypted chunks out of order,
+        // both of which corrupt the received file. Serialize handling so
+        // each message is fully processed before the next one starts.
+        let processing: Promise<void> = Promise.resolve();
+        ch.onmessage = (ev) => {
+          processing = processing
+            .then(() => handleReceiverMessage(ev))
+            .catch((err) => console.warn("[recv] message processing failed:", err));
         };
       };
 
